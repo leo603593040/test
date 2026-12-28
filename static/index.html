@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>回声 · 聊天室</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#edf1ee;color:#203930;font:15px/1.55 Inter,"PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif}
+button,select,input,textarea{font:inherit;color:inherit;border:0;background:transparent}
+button,select{cursor:pointer}
+button:hover,select:hover{filter:brightness(.9);background-color:#eaf1ec}
+button:disabled{opacity:.55}
+button,select{border-radius:10px;padding:8px 12px}
+main{max-width:1150px;margin:auto;height:100dvh;display:flex;flex-direction:column;padding:0 24px 26px}
+header,nav,form,.person,.line,.brand{display:flex;align-items:center;gap:12px}
+header{padding:22px 0}
+.brand{font-weight:750;font-size:22px;letter-spacing:2px}
+.logo,.primary{background:#17624f!important;color:white}
+.logo{display:grid;place-items:center;width:38px;height:38px;border-radius:12px}
+#status{margin-left:auto;color:#ad433f;font-size:13px}
+#status:before,.person:after{content:"";display:inline-block;background:currentColor;width:8px;height:8px;border-radius:50%;margin-right:7px}
+#status.live,.person:after{color:#20835c}
+#profile,select{background:white;border:1px solid #dce5df;max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+section{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 244px;background:white;border:1px solid #dbe4df;border-radius:20px;overflow:hidden;box-shadow:0 8px 30px #26433408}
+article{display:flex;flex-direction:column;min-height:0;min-width:0}
+nav{padding:16px 24px;border-bottom:1px solid #edf0ee}
+select{font-weight:bold;font-size:17px}
+#new{color:#236853}
+#log{flex:1;padding:20px 26px;overflow:auto;overflow-wrap:anywhere}
+#log:empty{display:grid;place-items:center}
+#log:empty:before{content:"还没有消息，发出第一条吧";color:#768781}
+.line{margin:0 0 20px;align-items:flex-start;gap:10px}
+.mine{flex-direction:row-reverse}
+.mine .body{align-items:flex-end}
+.body{display:flex;flex-direction:column;max-width:80%}
+small{font-size:12px;color:#687b73;margin-bottom:5px}
+.bubble{padding:10px 15px;border-radius:3px 15px 15px;background:#f0f3f2;white-space:pre-wrap}
+.mine .bubble{background:#d8f2df;border-radius:15px 3px 15px 15px}
+.avatar{flex:none;width:36px;height:36px;border-radius:12px;display:grid;place-items:center;background:#dcece5;color:#24694e;font-weight:bold}
+aside{border-left:1px solid #edf0ee;background:#fafbf9;overflow:auto;padding:24px 20px}
+h2{font-size:15px;margin:0 0 22px}
+.person{margin-bottom:18px;overflow-wrap:anywhere}
+.person:after{margin-left:auto;flex:none}
+form{margin:14px 22px 22px;padding:12px;border:1px solid #dbe4df;border-radius:16px}
+form:focus-within{border-color:#488871}
+textarea{resize:none;flex:1;min-width:0;outline:none;padding:8px}
+.primary{padding:10px 20px}
+#error{color:#ab3b29;margin:0 24px}
+#toggle{display:none;margin-left:auto}
+@media(max-width:720px){
+main{padding:0}header{padding:12px}.brand{font-size:18px}
+section{grid-template-columns:100%;border-radius:0;position:relative}
+aside{display:none;position:absolute;right:0;top:72px;bottom:0;width:220px;box-shadow:-4px 6px 18px #132e2010}
+aside.open,#toggle{display:block}
+nav,#log{padding:12px}form{margin:8px;padding:7px}nav{gap:4px}
+}
+</style>
+<main>
+<header>
+<div class="brand"><span class="logo"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M3 10v4m4.5-8v12M12 3v18m4.5-14v10M21 10v4"/></svg></span>回声</div>
+<span id="status" role="status">连接中</span>
+<button id="profile" title="切换用户名"></button>
+</header>
+<section>
+<article>
+<nav><select id="rooms" aria-label="选择房间"></select><button id="new">＋ 新建房间</button><button id="toggle">成员</button></nav>
+<div id="log" role="log"></div>
+<div id="error" role="alert"></div>
+<form><textarea rows="1" maxlength="65536" aria-label="消息" placeholder="输入消息…"></textarea><button class="primary">发送</button></form>
+</article>
+<aside><h2>在线成员 · <span id="count">0</span></h2><div id="people"></div></aside>
+</section>
+</main>
+<script>
+const $ = selector => document.querySelector(selector);
+const log = $('#log'), rooms = $('#rooms'), input = $('textarea');
+let user = localStorage.chatUser || '访客' + Math.random().toString(36).slice(2,8);
+let socket, retry, cursor = 0, generation = 0;
+let names = new Map();
+const seen = new Set();
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = className;
+  return node;
+}
+async function api(path, data) {
+  const response = await fetch(path, data && {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
+  });
+  const result = await response.json();
+  if (!response.ok) throw Error(typeof result.detail === 'string' ? result.detail : '请检查输入内容');
+  return result;
+}
+function report(error) {
+  $('#error').textContent = error instanceof TypeError ? '无法连接服务器，请稍后重试' : error.message;
+}
+function avatar(name) {
+  return element('span', Array.from(name)[0], 'avatar');
+}
+function render(message) {
+  if (message.room_id !== Number(rooms.value) || seen.has(message.id)) return;
+  seen.add(message.id);
+  const name = names.get(message.user) || message.user;
+  const row = element('div', '', message.user === user ? 'line mine' : 'line');
+  row.dataset.id = message.id;
+  const body = element('div','','body');
+  const time = new Date(message.timestamp * 1000).toLocaleString('zh-CN');
+  const prefix = {text:'', file:'[文件] ', system:'[系统] '}[message.type];
+  body.append(element('small', name + ' · ' + time,'meta'),
+              element('div', prefix + message.content,'bubble'));
+  row.append(avatar(name), body);
+  let next = log.lastElementChild;
+  while (next && Number(next.dataset.id) > message.id) next = next.previousElementSibling;
+  log.insertBefore(row, next ? next.nextSibling : log.firstChild);
+  log.scrollTop = log.scrollHeight;
+}
+async function refreshMembers() {
+  const users = await api('/users');
+  names = new Map(users.map(u => [u.username,u.display_name]));
+  const online = users.filter(u => u.online);
+  $('#count').textContent = online.length;
+  $('#people').replaceChildren(...online.map(u => {
+    const row = element('div','','person');
+    row.title = u.username;
+    row.append(avatar(u.display_name),element('span',u.display_name,'name'));
+    return row;
+  }));
+}
+async function catchUp(version) {
+  let page;
+  do {
+    page = await api('/rooms/' + rooms.value + '/messages?since=' + cursor);
+    if (version !== generation) return;
+    page.forEach(render);
+    if (page.length) cursor = page.at(-1).timestamp;
+  } while (page.length === 200);
+}
+function connect() {
+  clearTimeout(retry);
+  const version = ++generation;
+  if (socket) socket.close();
+  const url = new URL('/ws', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  url.search = new URLSearchParams({user,room_id:rooms.value});
+  socket = new WebSocket(url);
+  socket.onmessage = event => {
+    if (version === generation) render(JSON.parse(event.data));
+  };
+  socket.onopen = async () => {
+    if (version !== generation) return;
+    $('#status').className = 'live';
+    $('#status').textContent = '已连接';
+    $('#error').textContent = '';
+    refreshMembers().catch(report);
+    try {
+      await catchUp(version);
+    } catch (error) {
+      if (version === generation) socket.close();
+    }
+  };
+  socket.onclose = () => {
+    if (version !== generation) return;
+    $('#status').className = '';
+    $('#status').textContent = '重连中';
+    retry = setTimeout(connect,2000);
+  };
+}
+function switchRoom() {
+  cursor = 0;
+  seen.clear();
+  log.replaceChildren();
+  $('aside').classList.remove('open');
+  connect();
+}
+function identify() {
+  localStorage.chatUser = user;
+  $('#profile').textContent = user + ' ▾';
+}
+$('#profile').onclick = () => {
+  const next = prompt('用户名（最多 64 个字符）',user)?.trim();
+  if (!next || next === user) return;
+  if (next.length > 64) return report(Error('用户名过长'));
+  user = next;
+  identify();
+  switchRoom();
+};
+async function refreshRooms() {
+  const list = await api('/rooms');
+  for (const room of list) {
+    if (![...rooms.options].some(option => Number(option.value) === room.id))
+      rooms.add(new Option('# ' + room.name, room.id));
+  }
+}
+$('#new').onclick = async () => {
+  const name = prompt('房间名')?.trim();
+  if (!name) return;
+  try {
+    const room = await api('/rooms',{name});
+    await refreshRooms();
+    rooms.value = room.id;
+    switchRoom();
+  } catch (error) { report(error); }
+};
+rooms.onchange = switchRoom;
+$('#toggle').onclick = () => $('aside').classList.toggle('open');
+input.onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $('form').requestSubmit();
+  }
+};
+$('form').onsubmit = async event => {
+  event.preventDefault();
+  if (!input.value.trim() || input.disabled || !rooms.value) return;
+  input.disabled = true;
+  try {
+    render(await api('/send',{user, content:input.value,room_id:Number(rooms.value)}));
+    input.value = '';
+    $('#error').textContent = '';
+  } catch (error) { report(error); }
+  finally { input.disabled = false; input.focus(); }
+};
+async function start() {
+  identify();
+  try {
+    await Promise.all([refreshRooms(), refreshMembers()]);
+    switchRoom();
+    setInterval(() => Promise.all([refreshMembers(),refreshRooms()]).catch(report),5000);
+  } catch (error) {
+    report(error);
+    setTimeout(start,2000);
+  }
+}
+start();
+</script>
+</html>

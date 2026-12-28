@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!main.py
+!storage.py
+!static/
+!static/index.html

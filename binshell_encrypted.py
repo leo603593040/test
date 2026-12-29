@@ -1,10 +1,11 @@
 """BinShell Encrypted v1 • Python 3.10+ with Tk
 pip install cryptography pyserial pillow psutil
-pyinstaller --onefile --windowed binshell_encrypted.py
+pyinstaller --onefile --windowed --exclude-module pkg_resources --exclude-module setuptools binshell_encrypted.py
 
 Both peers enter the same fixed UTF-8 key. Only connection and path settings
 are saved. TCP carries frames directly, XMODEM-CRC transports the same stream
-in 128-byte packets followed by EOT. A reverse encrypted receipt confirms save.
+in 128-byte packets followed by EOT. DONE carries the 16-byte source MD5.
+The receiver re-reads the temporary file before publishing and returning a receipt.
 """
 import binascii
 import codecs
@@ -79,6 +80,10 @@ CAN = b"\x18"
 
 class PeerCancelled(ConnectionError):
     pass
+
+
+class FileRejected(ValueError):
+    """The peer completed XMODEM and returned a negative receipt."""
 
 
 class Link:
@@ -229,7 +234,7 @@ def send_frame(stream, cipher, kind, data, context=b""):
 
 
 def read_frame(stream, cipher, expected, context=b""):
-    head = stream.read(HEADER.size)
+    head = stream.read(HEADER.size, 300) if expected == SAVED else stream.read(HEADER.size)
     magic, length, kind = HEADER.unpack(head)
     require(magic == MAGIC and kind == expected and 28 <= length <= BLOCK + 28,
             "帧头、类型或长度无效")
@@ -243,7 +248,7 @@ def read_frame(stream, cipher, expected, context=b""):
 
 def metadata_cipher(secret):
     # The receiver needs the encrypted filename before deriving the file key.
-    return AESGCM(hmac.digest(secret, b"BinShell Encrypted v1 metadata", "sha256")[:16])
+    return AESGCM(hmac.digest(secret, b"BinShell Encrypted v1 MD5 metadata", "sha256")[:16])
 
 
 def file_cipher(secret, name):
@@ -255,6 +260,7 @@ def check_size(size, mode):
 
 
 def transfer_blocks(stream, source, size, cipher, session, sending, emit):
+    digest = hashlib.md5(usedforsecurity=False) if sending else None
     pos = 0
     last = 0
     while pos < size:
@@ -263,6 +269,7 @@ def transfer_blocks(stream, source, size, cipher, session, sending, emit):
         if sending:
             data = source.read(length)
             require(len(data) == length, "源文件已改变")
+            digest.update(data)
             send_frame(stream, cipher, DATA, data, context)
         else:
             data = read_frame(stream, cipher, DATA, context)
@@ -271,8 +278,19 @@ def transfer_blocks(stream, source, size, cipher, session, sending, emit):
         pos += length
         now = time.monotonic()
         if now - last >= 0.1:
-            emit("progress", pos * 100 / size)
+            emit("progress", pos * 99 / size)
             last = now
+    if sending:
+        return digest.digest()
+
+
+def disk_md5(path, link):
+    digest = hashlib.md5(usedforsecurity=False)
+    with path.open("rb") as stored:
+        while chunk := stored.read(1 << 20):
+            link.check()
+            digest.update(chunk)
+    return digest.digest()
 
 
 def send_file(link, path, secret, mode, emit):
@@ -280,7 +298,8 @@ def send_file(link, path, secret, mode, emit):
     session = os.urandom(16)
     cipher = file_cipher(secret, name)
     with path.open("rb") as source:
-        size = os.fstat(source.fileno()).st_size
+        initial = os.fstat(source.fileno())
+        size = initial.st_size
         check_size(size, mode)
         stream = link
         if link.serial:
@@ -288,14 +307,18 @@ def send_file(link, path, secret, mode, emit):
             stream = XStream(link)
         metadata = session + struct.pack("!Q", size) + name.encode()
         send_frame(stream, metadata_cipher(secret), META, metadata)
-        transfer_blocks(stream, source, size, cipher, session, True, emit)
-        require(not source.read(1), "源文件已改变")
-        send_frame(stream, cipher, DONE, b"", session)
+        digest = transfer_blocks(stream, source, size, cipher, session, True, emit)
+        require(not source.read(1) and os.fstat(source.fileno()).st_mtime_ns == initial.st_mtime_ns,
+                "源文件已改变")
+        send_frame(stream, cipher, DONE, digest, session)
         if link.serial:
             stream.finish(True)
-    require(read_frame(link, cipher, SAVED, session) == b"", "保存回执无效")
+    receipt = read_frame(link, cipher, SAVED, session)
+    if receipt == b"BAD_MD5":
+        raise FileRejected("接收端 MD5 校验失败，文件已丢弃")
+    require(receipt == digest, "保存回执无效")
     emit("progress", 100)
-    emit("log", f"发送完成  {name}  ({size:,} B)")
+    emit("log", f"发送完成  {name}  ({size:,} B)  MD5 {digest.hex()}")
 
 
 def receive_file(link, folder, secret, mode, emit):
@@ -314,9 +337,16 @@ def receive_file(link, folder, secret, mode, emit):
     try:
         with temp:
             transfer_blocks(stream, temp, size, cipher, session, False, emit)
-            require(read_frame(stream, cipher, DONE, session) == b"", "结束帧无效")
+            expected = read_frame(stream, cipher, DONE, session)
             if link.serial:
                 stream.finish(False)
+        emit("log", f"正在校验 MD5  {name}")
+        actual = disk_md5(Path(temp.name), link)
+        if actual != expected:
+            Path(temp.name).unlink()
+            emit("log", f"MD5 校验失败，已丢弃  {name}")
+            send_frame(link, cipher, SAVED, b"BAD_MD5", session)
+            return
         # Publish only authenticated files, without replacing a concurrent save.
         if os.name == "nt":
             os.rename(temp.name, target)
@@ -325,9 +355,9 @@ def receive_file(link, folder, secret, mode, emit):
     finally:
         Path(temp.name).unlink(missing_ok=True)
     emit("progress", 100)
-    emit("log", f"已保存  {target}")
+    emit("log", f"MD5 校验通过  {actual.hex()}  已保存  {target}")
     emit("preview", target)
-    send_frame(link, cipher, SAVED, b"", session)
+    send_frame(link, cipher, SAVED, actual, session)
 
 
 def run(config, sending, secret, stop, emit):
@@ -363,10 +393,11 @@ def run(config, sending, secret, stop, emit):
                     session(port)
                     if sending:
                         return
-                except serial.SerialException:
+                except (serial.SerialException, FileRejected):
                     raise
                 except (ValueError, OSError) as exc:
-                    port.write(CAN * 2)
+                    if not isinstance(exc, PeerCancelled):
+                        port.write(CAN * 2)
                     if sending or stop.is_set():
                         raise
                     emit("log", f"本次接收中止  {exc}")
@@ -511,7 +542,7 @@ class App:
         title.grid(row=0, column=0, sticky="ew")
         ttk.Label(title, text="BinShell Encrypted", font=("Segoe UI", 17, "bold"),
                   foreground="#105475").pack(side="left")
-        ttk.Label(title, text="AES-128-GCM").pack(side="right")
+        ttk.Label(title, text="AES-128-GCM  ·  MD5").pack(side="right")
         self.options = ttk.Frame(frame)
         self.options.grid(row=1, column=0, sticky="ew", pady=10)
         for key, choices in [("role", ("发送端", "接收端")), ("mode", ("TCP", "XMODEM"))]:

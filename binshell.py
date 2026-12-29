@@ -17,7 +17,7 @@ USAGE = """Usage:
 
 
 def validate_name(name):
-    if not name or name in (".", "..") or "\0" in name or Path(name).name != name:
+    if Path(name).name != name:
         raise ValueError("Invalid filename")
     if os.name == "nt" and (
         ":" in name or name.endswith((" ", ".")) or Path(name).is_reserved()
@@ -39,6 +39,8 @@ def read_header(stream):
     if version != VERSION:
         raise ValueError(f"Unsupported version: {version}")
     name = read_exact(stream, length).decode("utf-8")
+    if name in ("", ".", "..") or "\0" in name or "/" in name:
+        raise ValueError("Invalid container filename")
     size, crc = METADATA.unpack(read_exact(stream, METADATA.size))
     return name, size, crc
 

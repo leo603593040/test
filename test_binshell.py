@@ -102,6 +102,15 @@ class BinShellTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     binshell.validate_name(name)
 
+    def test_invalid_header_names(self):
+        for name in (b"", b".", b"..", b"dir/file", b"a\0b"):
+            with self.subTest(name=name):
+                prefix = b"BSH1\x01\x00" + len(name).to_bytes(2, "little")
+                self.archive.write_bytes(prefix + name + bytes(12))
+                self.cli("info", self.archive, expected=1)
+                self.cli("unpack", self.archive, self.output, expected=1)
+                self.assertFalse(self.output.exists())
+
     def test_info_foreign_filename(self):
         self.archive.write_bytes(b"BSH1\x01\x00\x03\x00a:b" + bytes(12))
         with patch("binshell.Path", PureWindowsPath), patch("binshell.os.name", "nt"):

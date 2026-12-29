@@ -3,7 +3,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from unittest.mock import patch
+
+import binshell
 
 SCRIPT = Path(__file__).with_name("binshell.py")
 
@@ -92,6 +95,12 @@ class BinShellTests(unittest.TestCase):
         self.cli("unpack", self.archive, self.output)
         for path in (self.archive, self.output / source.name):
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_windows_aliases(self):
+        with patch("binshell.Path", PureWindowsPath), patch("binshell.os.name", "nt"):
+            for name in ("report.", "report ", "report:part"):
+                with self.assertRaises(ValueError):
+                    binshell.validate_name(name)
 
     def test_missing(self):
         self.cli("pack", self.root / "missing", self.archive, expected=1)

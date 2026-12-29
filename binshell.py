@@ -19,7 +19,9 @@ USAGE = """Usage:
 def validate_name(name):
     if not name or name in (".", "..") or "\0" in name or Path(name).name != name:
         raise ValueError("Invalid filename")
-    if os.name == "nt" and (":" in name or Path(name).is_reserved()):
+    if os.name == "nt" and (
+        ":" in name or name.endswith((" ", ".")) or Path(name).is_reserved()
+    ):
         raise ValueError("Invalid Windows filename")
 
 

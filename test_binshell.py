@@ -83,6 +83,16 @@ class BinShellTests(unittest.TestCase):
         self.cli("unpack", self.archive, self.root, expected=1)
         self.assertEqual(source.read_bytes(), b"abc")
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX permissions")
+    def test_private_output(self):
+        source = self.root / "private"
+        source.write_bytes(b"secret")
+        self.archive.touch(mode=0o600)
+        self.cli("pack", source, self.archive)
+        self.cli("unpack", self.archive, self.output)
+        for path in (self.archive, self.output / source.name):
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+
     def test_missing(self):
         self.cli("pack", self.root / "missing", self.archive, expected=1)
         self.cli("unpack", self.archive, self.output, expected=1)

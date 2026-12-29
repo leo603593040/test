@@ -47,7 +47,10 @@ def write_output(source, target, header, payload):
         raise ValueError("Input and output refer to the same file")
     # Publish only a complete file, without following a destination symlink.
     temp = target.with_name(".binshell-" + os.urandom(16).hex())
-    stream = temp.open("xb")
+    def private_opener(path, flags):
+        return os.open(path, flags, 0o600)
+
+    stream = open(temp, "xb", opener=private_opener)
     try:
         with stream:
             stream.write(header)

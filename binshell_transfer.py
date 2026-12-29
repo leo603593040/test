@@ -117,12 +117,20 @@ def manifest(folder, mode, check):
     return files
 
 
+CAN = b"\x18"
+
+
+class PeerCancelled(ConnectionError):
+    pass
+
+
 class Link:
     def __init__(self, port, mode, stop):
         self.port = port
         self.serial = mode == "XMODEM"
         self.block = 128 if self.serial else 4096
         self.stop = stop
+        self.active = False
 
     def check(self):
         if self.stop.is_set():
@@ -153,11 +161,20 @@ class Link:
         if self.serial:
             require(self.port.write(data) == len(data), "串口写入不完整")
         else:
-            self.port.settimeout(15)
-            try:
-                self.port.sendall(data)
-            finally:
-                self.port.settimeout(0.5)
+            # Keep the socket's short timeout so Stop works under backpressure.
+            pending = memoryview(data)
+            deadline = time.monotonic() + 15
+            while pending:
+                self.check()
+                try:
+                    sent = self.port.send(pending)
+                except socket.timeout:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("TCP 写入超时")
+                    continue
+                if not sent:
+                    raise ConnectionError("连接中断")
+                pending = pending[sent:]
 
     def send(self, kind, value):
         data = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
@@ -165,13 +182,20 @@ class Link:
         frame = HEADER.pack(b"\xb5\xb6", len(data), kind) + data
         self.write(frame + CRC.pack(binascii.crc_hqx(frame, 0)))
 
+    def control(self, timeout=120):
+        # Interpret CAN only at a control boundary, never inside binary payloads.
+        token = self.read(1, timeout)
+        if token == CAN and self.read(1, 1) == CAN:
+            raise PeerCancelled("对端已取消串口传输")
+        return token
+
     def receive(self, expected):
-        if self.serial and expected == DONE:
+        if self.serial:
+            first = self.control(600)
             # Re-ACK a repeated EOT if the original ACK was lost.
-            first = self.read(1)
-            while first == EOT:
+            while expected == DONE and first == EOT:
                 self.write(ACK)
-                first = self.read(1)
+                first = self.control()
             head = first + self.read(HEADER.size - 1)
         else:
             head = self.read(HEADER.size, 600)
@@ -232,8 +256,9 @@ def start_info(item, block):
 def send_batch(link, folder, files, resume, report):
     state = State(folder, True)
     if link.serial:
+        link.active = True
         link.write(b"C")
-        require(link.read(1) == b"C", "串口握手失败")
+        require(link.control() == b"C", "串口握手失败")
     link.send(HELLO, files)
     ack = link.receive(ACCEPT)
     require(ack["ok"], ack.get("reason", "拒绝接收"))
@@ -258,7 +283,7 @@ def send_batch(link, folder, files, resume, report):
         with (folder / name).open("rb") as stream:
             stream.seek(pos)
             if link.serial:
-                require(link.read(1) == b"C", "未收到 XMODEM 请求")
+                require(link.control() == b"C", "未收到 XMODEM 请求")
             while pos < size:
                 length = min(link.block, size - pos)
                 chunk = stream.read(length)
@@ -283,7 +308,8 @@ def send_batch(link, folder, files, resume, report):
 
 def receive_batch(link, folder, confirm, report):
     if link.serial:
-        require(link.read(1, float("inf")) == b"C", "等待串口握手")
+        require(link.control(float("inf")) == b"C", "等待串口握手")
+        link.active = True
         link.write(b"C")
     files = link.receive(HELLO)
     try:
@@ -296,6 +322,8 @@ def receive_batch(link, folder, confirm, report):
     link.send(ACCEPT, dict(ok=True))
     try:
         receive_files(link, folder, files, state, report)
+    except PeerCancelled:
+        raise
     except Exception as exc:
         try:
             link.send(ERROR, str(exc))
@@ -373,7 +401,7 @@ def xretry(link, packet):
     for _ in range(10):
         link.write(packet)
         try:
-            reply = link.read(1, 5)
+            reply = link.control(5)
         except TimeoutError:
             continue
         if reply == ACK:
@@ -392,7 +420,7 @@ def xsend(link, number, chunk):
 def xreceive(link, number, ending=False):
     for _ in range(10):
         try:
-            start = link.read(1, 7)
+            start = link.control(7)
             if ending and start == EOT:
                 link.write(ACK)
                 return
@@ -442,10 +470,18 @@ def run(config, sending, resume, stop, emit, confirm):
 
     def session(port):
         link = Link(port, mode, stop)
-        if sending:
-            send_batch(link, folder, files, resume, report)
-        else:
-            receive_batch(link, folder, confirm, report)
+        try:
+            if sending:
+                emit("log", "等待接收端确认清单")
+                send_batch(link, folder, files, resume, report)
+            else:
+                receive_batch(link, folder, confirm, report)
+        except Exception:
+            emit("interrupted", "已暂停" if stop.is_set() else "已中断")
+            if link.serial and link.active and stop.is_set():
+                # Link.write checks the local stop flag, but the peer needs CAN.
+                port.write(CAN * 2)
+            raise
         emit("log", "批次完成")
 
     if mode == "XMODEM":
@@ -454,7 +490,6 @@ def run(config, sending, resume, stop, emit, confirm):
                            write_timeout=30) as port:
             while not stop.is_set():
                 emit("log", "串口已打开 " + config["com"])
-                port.reset_input_buffer()
                 try:
                     session(port)
                 except (ValueError, TimeoutError, ConnectionError, KeyError,
@@ -515,6 +550,20 @@ def main():
         settings = load(CONFIG)
     except (OSError, ValueError):
         settings = {}
+    original = settings.copy()
+
+    def persist():
+        # Two local windows may have loaded the same earlier settings.
+        try:
+            current = load(CONFIG)
+        except ValueError:
+            current = {}
+        for key, values in settings.items():
+            if values != original.get(key, defaults):
+                current[key] = values
+        save(CONFIG, current)
+        original.update(settings)
+
     fields = {key: tk.StringVar() for key in defaults}
     events = queue.Queue()
     stop = threading.Event()
@@ -645,6 +694,15 @@ def main():
     def emit(kind, data):
         events.put((kind, data))
 
+    pending_answer = None
+
+    def respond(accepted):
+        nonlocal pending_answer
+        if pending_answer is not None:
+            pending_answer.put(accepted)
+            pending_answer = None
+        approval.grid_remove()
+
     def confirm(files):
         answer = queue.Queue()
         emit("confirm", (files, answer))
@@ -664,7 +722,7 @@ def main():
         sending = role.get() == roles[0]
         settings[role.get()] = config
         try:
-            save(CONFIG, settings)
+            persist()
         except OSError as exc:
             log(str(exc))
             return
@@ -690,8 +748,16 @@ def main():
     for button in (start, resume, cancel):
         button.pack(side="left", padx=5)
 
+    approval = ttk.Frame(pane)
+    approval.grid(row=4, columnspan=3, sticky="ew", pady=5)
+    prompt = ttk.Label(approval)
+    prompt.pack(side="left")
+    ttk.Button(approval, text="拒绝", command=lambda: respond(False)).pack(side="right")
+    ttk.Button(approval, text="确认接收", command=lambda: respond(True)).pack(side="right", padx=6)
+    approval.grid_remove()
+
     def poll():
-        nonlocal busy
+        nonlocal busy, pending_answer
         for _ in range(100):
             if events.empty():
                 break
@@ -701,12 +767,18 @@ def main():
             elif kind == "list":
                 display(data)
             elif kind == "confirm":
-                files, answer = data
+                files, pending_answer = data
                 display(files)
-                root.update_idletasks()
-                answer.put(not stop.is_set() and messagebox.askyesno(
-                    "确认接收", f"接收 {len(files)} 个文件，共 {sum(f['size'] for f in files):,} 字节？"
-                    "\n还原时将覆盖输出目录中的同名文件。"))
+                total = sum(item["size"] for item in files)
+                prompt.configure(text=f"共 {total:,} 字节，确认后将覆盖同名文件")
+                approval.grid()
+                log("请核对清单并确认接收")
+            elif kind == "interrupted":
+                for row in rows.values():
+                    status = table.set(row, "status")
+                    if status.startswith(("发送中", "接收中", "等待中")):
+                        _, _, percent = status.partition(" ")
+                        table.set(row, "status", f"{data} {percent}")
             elif kind == "progress":
                 item, pos, status = data
                 row = rows[item["name"]]
@@ -717,6 +789,7 @@ def main():
                 if status in ("发送完成", "已跳过", "已还原"):
                     log(f'{item["name"]} {status} ({pos:,} B)')
             elif kind == "idle":
+                respond(False)
                 busy = False
                 for widget in controls:
                     widget.state(["!disabled"])
@@ -735,7 +808,7 @@ def main():
         else:
             settings[role.get()] = {key: var.get() for key, var in fields.items()}
             try:
-                save(CONFIG, settings)
+                persist()
             except OSError as exc:
                 messagebox.showerror("配置保存失败", str(exc))
             root.destroy()

@@ -39,7 +39,6 @@ def read_header(stream):
     if version != VERSION:
         raise ValueError(f"Unsupported version: {version}")
     name = read_exact(stream, length).decode("utf-8")
-    validate_name(name)
     size, crc = METADATA.unpack(read_exact(stream, METADATA.size))
     return name, size, crc
 
@@ -75,6 +74,7 @@ def pack(source, target):
 def unpack(source, directory):
     with source.open("rb") as stream:
         name, size, crc = read_header(stream)
+        validate_name(name)
         payload = stream.read()
     if len(payload) != size:
         raise ValueError(f"Payload size mismatch: expected {size}, got {len(payload)}")

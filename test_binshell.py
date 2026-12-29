@@ -102,6 +102,13 @@ class BinShellTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     binshell.validate_name(name)
 
+    def test_info_foreign_filename(self):
+        self.archive.write_bytes(b"BSH1\x01\x00\x03\x00a:b" + bytes(12))
+        with patch("binshell.Path", PureWindowsPath), patch("binshell.os.name", "nt"):
+            with patch("builtins.print") as output:
+                binshell.info(self.archive)
+            self.assertIn("a:b", output.call_args.args[0])
+
     def test_missing(self):
         self.cli("pack", self.root / "missing", self.archive, expected=1)
         self.cli("unpack", self.archive, self.output, expected=1)

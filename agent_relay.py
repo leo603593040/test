@@ -149,7 +149,7 @@ CHAT_HTML = r'''<!-- Agent聊天室 v3 -->
   .input-bar button:hover { background: #2ea043; }
   .input-bar .mic-btn {
     padding: 10px 14px; border-radius: 8px; border: 1px solid #30363d;
-    background: #0d1117; color: #8b949e; font-size: 18px; cursor: pointer;
+    background: #0d1117; color: #c9d1d9; font-size: 14px; cursor: pointer; min-width: 8em;
     transition: all 0.3s;
   }
   .input-bar .mic-btn:hover { border-color: #58a6ff; color: #58a6ff; }
@@ -318,7 +318,7 @@ CHAT_HTML = r'''<!-- Agent聊天室 v3 -->
 <div class="input-modes">
   <button class="mode-btn active" id="modeText" onclick="toggleMode('text')">📝 文字</button>
   <button class="mode-btn active" id="modeVoice" onclick="toggleMode('voice')">🎤 语音</button>
-  <button class="mode-btn" id="modeContinuous" onclick="toggleMode('continuous')">🔄 持续</button>
+  <button class="mode-btn" id="modeContinuous" onclick="toggleMode('continuous')" aria-pressed="false" title="持续监听时可暂停和继续">🔄 持续监听</button>
 </div>
 <div class="input-bar">
   <div id="textInputArea" class="input-area">
@@ -327,7 +327,7 @@ CHAT_HTML = r'''<!-- Agent聊天室 v3 -->
   </div>
   <button class="at-btn" id="atBtn" onclick="openAtMention()" title="提及成员">📢 @</button>
   <div id="voiceInputArea" class="input-area">
-    <button class="mic-btn" id="micBtn" onclick="toggleMic()" title="语音输入">🎤</button>
+    <button class="mic-btn" id="micBtn" onclick="toggleMic()" title="开始录音">🎤 开始录音</button>
   </div>
   <button id="langBtn" class="lang-btn" onclick="toggleLanguage()" title="切换语音识别语言">🌐 中文</button>
   <button onclick="sendMsg()">发送</button>
@@ -627,7 +627,7 @@ async function getFeed() {
     }
     feedInitialized = true;
     if (agentsChanged) getStatus();
-    if (playback && !recognizer) speak(playback.msg.content, playback.button);
+    if (playback && micState === 'idle') speak(playback.msg.content, playback.button);
   } catch {
     document.getElementById('online').textContent = '连接中断，正在重试…';
   } finally {
@@ -682,9 +682,10 @@ function registerAgents() {
 // ── 输入模式切换 ──────────────────────────────────
 function toggleMode(mode) {
   if (mode === 'continuous') {
-    if (micState === 'recording') pauseMic();
-    const btn = document.getElementById('modeContinuous');
-    btn.classList.toggle('active');
+    const enabled = continuousMode.classList.toggle('active');
+    continuousMode.setAttribute('aria-pressed', String(enabled));
+    if (micState === 'paused') setMicState('idle');
+    else setMicState(micState, voiceStatus.textContent);
     return;
   }
   const btn = document.getElementById('mode' + mode.charAt(0).toUpperCase() + mode.slice(1));
@@ -744,7 +745,7 @@ function closeAtDropdown() {
 }
 
 document.getElementById('input').addEventListener('input', function() {
-  if (recognizer) stopMic();
+  if (micState === 'recording' || micState === 'stopping') stopMic();
   const pos = this.selectionStart;
   const val = this.value;
   const before = val.slice(0, pos);
@@ -823,6 +824,8 @@ const voiceStatus = document.getElementById('voice-status');
 const continuousMode = document.getElementById('modeContinuous');
 let recognizer = null;
 let micState = 'idle';
+let restartTimer;
+let retryDelay = 500;
 
 function updateLanguage() {
   const button = document.getElementById('langBtn');
@@ -834,18 +837,25 @@ function toggleLanguage() {
   voiceLanguage = voiceLanguage === 'zh-CN' ? 'en-US' : 'zh-CN';
   saveSetting('language', voiceLanguage);
   updateLanguage();
-  if (micState === 'recording') pauseMic();
+  // 保持录音意图，等本轮最终结果返回后以新语言继续。
+  if (micState === 'recording') recognizer?.stop();
 }
 
 function setMicState(state, message = '') {
   micState = state;
   const recording = state === 'recording';
-  const paused = state === 'paused' || state === 'pausing';
+  const continuous = continuousMode.classList.contains('active');
   mic.classList.toggle('recording', recording);
-  mic.classList.toggle('paused', paused);
-  mic.disabled = state === 'pausing';
-  mic.textContent = recording ? '⏸️' : paused ? '▶️' : '🎤';
-  mic.title = recording ? '暂停录音' : paused ? '继续录音' : '语音输入';
+  mic.classList.toggle('paused', state === 'paused');
+  mic.disabled = state === 'stopping';
+  const labels = {
+    idle: '🎤 开始录音',
+    recording: continuous ? '⏸️ 暂停' : '⏹️ 停止',
+    stopping: '正在结束…',
+    paused: '▶️ 继续'
+  };
+  mic.textContent = labels[state];
+  mic.title = mic.textContent;
   mic.setAttribute('aria-label', mic.title);
   voiceStatus.textContent = message;
   voiceStatus.classList.toggle('active', Boolean(message));
@@ -853,25 +863,31 @@ function setMicState(state, message = '') {
 
 // 发送或切换会话时忽略上一轮识别迟到的回调。
 function stopMic() {
+  clearTimeout(restartTimer);
   const current = recognizer;
   recognizer = null;
   setMicState('idle');
   current?.abort();
 }
 
-function pauseMic() {
-  setMicState('pausing', '正在暂停…');
-  try {
-    recognizer.stop();
-  } catch {
-    recognizer = null;
+function finishRecording() {
+  if (continuousMode.classList.contains('active')) {
     setMicState('paused', '已暂停，点击继续录音');
+  } else {
+    setMicState('idle', input.value.trim() ? '录音已停止，请确认文字后发送' : '没有听到声音，请重试');
   }
 }
 
 function toggleMic() {
-  if (micState === 'pausing') return;
-  if (micState === 'recording') return pauseMic();
+  if (micState === 'stopping' || input.readOnly) return;
+  if (micState === 'recording') {
+    clearTimeout(restartTimer);
+    if (!recognizer) return finishRecording();
+    // stop 之后仍可能收到最终转写，等 onend 再结束本轮。
+    setMicState('stopping', '正在完成转写…');
+    recognizer.stop();
+    return;
+  }
   const local = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   if (location.protocol !== 'https:' && !local) {
     setMicState('idle', '语音需要 HTTPS，请使用 HTTPS 或 localhost 访问');
@@ -881,56 +897,61 @@ function toggleMic() {
     setMicState('idle', '浏览器不支持语音识别，请使用 Chrome 或 Edge');
     return;
   }
+  if (document.getElementById('textInputArea').classList.contains('hidden')) toggleMode('text');
+  if (document.getElementById('voiceInputArea').classList.contains('hidden')) toggleMode('voice');
+  stopSpeaking();
+  closeAtDropdown();
+  retryDelay = 500;
+  setMicState('recording', '正在启动麦克风…');
   startMic();
 }
 
 function startMic() {
-  stopSpeaking();
-  closeAtDropdown();
+  if (micState !== 'recording' || recognizer) return;
   const prefix = input.value;
   const session = new SpeechRecognition();
   session.lang = voiceLanguage;
-  session.continuous = continuousMode.classList.contains('active');
+  session.continuous = true;
   session.interimResults = true;
   recognizer = session;
-  let transcript = '';
-  setMicState('recording', '正在启动麦克风…');
+  let disconnected = false;
   session.onstart = () => {
-    if (recognizer !== session || micState === 'pausing') return;
-    setMicState('recording', session.continuous ? '持续监听中…' : '正在聆听，结束后自动发送');
+    if (recognizer !== session || micState !== 'recording') return;
+    setMicState('recording', '正在录音，文字将实时显示在输入框');
   };
   session.onresult = event => {
     if (recognizer !== session) return;
     // results 包含本轮的所有最终及临时结果，临时结果可能被后续事件修正。
     const text = Array.from(event.results, result => result[0].transcript).join('');
     if (!text) return;
-    transcript = text;
+    retryDelay = 500;
     input.value = prefix + text;
   };
   session.onerror = event => {
-    if (recognizer !== session || micState === 'pausing') return;
-    if (event.error === 'no-speech' && session.continuous) return;
+    if (recognizer !== session || micState === 'stopping') return;
+    if (event.error === 'no-speech') return;
+    if (event.error === 'network' || event.error === 'aborted') {
+      disconnected = true;
+      return;
+    }
     recognizer = null;
     const errors = {
       'not-allowed': '请允许浏览器使用麦克风',
-      'no-speech': '没有听到声音，请重试',
-      'audio-capture': '无法使用麦克风',
-      'network': '无法连接语音识别服务'
+      'audio-capture': '无法使用麦克风'
     };
     setMicState('idle', errors[event.error] || '语音识别失败，请重试');
   };
   session.onend = () => {
     if (recognizer !== session) return;
     recognizer = null;
-    if (micState === 'pausing') {
-      setMicState('paused', '已暂停，点击继续录音');
-      return;
-    }
-    setMicState('idle');
-    if (session.continuous) {
-      if (continuousMode.classList.contains('active')) startMic();
-    } else if (transcript.trim()) {
-      sendMsg();
+    if (micState === 'stopping') return finishRecording();
+    // 浏览器可能因静音、时长限制或网络中断而结束会话。
+    if (disconnected) {
+      setMicState('recording', '语音识别已断开，正在重连…');
+      restartTimer = setTimeout(startMic, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 8000);
+    } else {
+      startMic();
     }
   };
   try {

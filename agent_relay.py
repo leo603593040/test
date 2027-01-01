@@ -387,8 +387,8 @@ function recipientFor(msg) {
 
 function messageForContact(msg, name) {
   if (name === 'ALL') return true;
-  if (msg.from === name) return !msg.to || msg.to === 'ALL' || msg.to === USER;
-  return msg.from === USER && (!msg.recipient || msg.recipient === name);
+  if (msg.type === 'system') return false;
+  return msg.from === name || msg.from === USER;
 }
 
 function updateStatus() {
@@ -469,20 +469,20 @@ function renderContacts() {
 
 function selectContact(name) {
   document.body.classList.remove('show-contacts');
-  if (name === selectedContact) return;
-  stopMic();
-  stopSpeaking();
-  closeAtDropdown();
-  drafts.set(selectedContact, input.value);
-  selectedContact = name;
-  input.value = drafts.get(name) || '';
-  saveSetting('contact', name);
-  renderContacts();
-  const stream = document.getElementById('messages');
-  stream.replaceChildren();
-  for (const msg of allMessages) {
-    if (messageForContact(msg, selectedContact)) addMsg(msg);
+  if (name !== selectedContact) {
+    stopMic();
+    closeAtDropdown();
+    drafts.set(selectedContact, input.value);
+    selectedContact = name;
+    input.value = drafts.get(name) || '';
+    saveSetting('contact', name);
   }
+  stopSpeaking();
+  const stream = document.getElementById('messages');
+  const history = document.createDocumentFragment();
+  for (const msg of allMessages) addMsg(msg, history);
+  stream.replaceChildren(history);
+  renderContacts();
   stream.scrollTop = stream.scrollHeight;
 }
 
@@ -541,8 +541,9 @@ function toggleAutoSpeak() {
   updateAutoSpeak();
 }
 
-function addMsg(msg) {
-  const div = document.getElementById('messages');
+function addMsg(msg, target) {
+  // 切换会话、刷新和增量轮询共用同一个过滤入口。
+  if (!messageForContact(msg, selectedContact)) return null;
   const el = document.createElement('div');
   el.className = 'msg';
   
@@ -580,7 +581,7 @@ function addMsg(msg) {
   button.setAttribute('aria-label', '朗读消息');
   button.onclick = event => { event.stopPropagation(); speak(msg.content, button); };
   (el.querySelector('.msg-footer') || el).appendChild(button);
-  div.appendChild(el);
+  target.appendChild(el);
   return button;
 }
 
@@ -615,8 +616,8 @@ async function getFeed() {
         input.placeholder = '🔔 有人提到你！';
         mentionTimer = setTimeout(() => { input.placeholder = '按 Enter 发送消息...'; }, 5000);
       }
-      if (!messageForContact(msg, selectedContact)) continue;
-      const button = addMsg(msg);
+      const button = addMsg(msg, stream);
+      if (!button) continue;
       if (msg.from === USER) sent = true;
       else if (feedInitialized && autoSpeak && msg.type !== 'system') playback = {msg, button};
     }

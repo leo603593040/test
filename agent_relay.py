@@ -914,7 +914,6 @@ function startMic() {
   session.continuous = true;
   session.interimResults = true;
   recognizer = session;
-  let disconnected = false;
   session.onstart = () => {
     if (recognizer !== session || micState !== 'recording') return;
     setMicState('recording', '正在录音，文字将实时显示在输入框');
@@ -927,38 +926,29 @@ function startMic() {
     retryDelay = 500;
     input.value = prefix + text;
   };
-  session.onerror = event => {
-    if (recognizer !== session || micState === 'stopping') return;
-    if (event.error === 'no-speech') return;
-    if (event.error === 'network' || event.error === 'aborted') {
-      disconnected = true;
-      return;
-    }
-    recognizer = null;
-    const errors = {
-      'not-allowed': '请允许浏览器使用麦克风',
-      'audio-capture': '无法使用麦克风'
-    };
-    setMicState('idle', errors[event.error] || '语音识别失败，请重试');
-  };
-  session.onend = () => {
+  // 有的浏览器仅触发 error，有的随后再触发 end。每轮只处理一次。
+  function endSession(error) {
     if (recognizer !== session) return;
     recognizer = null;
     if (micState === 'stopping') return finishRecording();
-    // 浏览器可能因静音、时长限制或网络中断而结束会话。
-    if (disconnected) {
-      setMicState('recording', '语音识别已断开，正在重连…');
-      restartTimer = setTimeout(startMic, retryDelay);
-      retryDelay = Math.min(retryDelay * 2, 8000);
-    } else {
-      startMic();
-    }
-  };
+    if (!error) return startMic();
+
+    const errors = {
+      'no-speech': '未检测到语音，正在继续监听…',
+      'not-allowed': '请允许浏览器使用麦克风，将自动重试',
+      'service-not-allowed': '语音服务不可用，将自动重试',
+      'audio-capture': '请检查麦克风连接，将自动重试'
+    };
+    setMicState('recording', errors[error] || '语音识别已断开，正在重连…');
+    restartTimer = setTimeout(startMic, retryDelay);
+    retryDelay = Math.min(retryDelay * 2, 8000);
+  }
+  session.onerror = event => endSession(event.error);
+  session.onend = () => endSession();
   try {
     session.start();
-  } catch {
-    recognizer = null;
-    setMicState('idle', '无法启动语音识别，请检查麦克风权限');
+  } catch (error) {
+    endSession(error.name);
   }
 }
 
